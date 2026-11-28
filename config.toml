@@ -1,0 +1,46 @@
+# Amazon.in review scraper - settings
+# 0 means "no limit" for every numeric limit below.
+
+[settings]
+marketplace_domain = "www.amazon.in"
+cdp_url = "http://127.0.0.1:9222"
+
+# Browser
+profile_dir = "browser_profile_chrome"   # your logged-in session lives here (local folder only)
+headless = false                  # keep false: you may need to solve a CAPTCHA / OTP
+browser_channel = "chrome"              # "" = bundled Chromium, or "chrome" / "msedge" to use installed browser
+
+# What to collect
+sort_by = "recent"                # "recent" or "helpful"
+reviewer_type = "all_reviews"     # "all_reviews" or "avp_only_reviews" (verified purchases only)
+max_reviews_per_product = 0       # 0 = full history
+max_pages_per_product = 0         # 0 = no page cap
+date_from = ""                    # e.g. "2025-01-01"  (oldest review date to keep)
+date_to = ""                      # e.g. "2025-03-31"  (newest review date to keep)
+# With a date range the app forces sort_by = "recent" and always starts from page 1,
+# because it has to page past reviews newer than date_to before it reaches your range.
+stop_when_known = true            # on full-history re-runs, stop once a whole page is already stored
+
+# Pacing (seconds) - behave like one careful person
+page_delay_min = 4
+page_delay_max = 9
+product_delay_min = 20
+product_delay_max = 45
+long_break_every_pages = 10       # extra break every N pages
+long_break_min = 30
+long_break_max = 60
+
+# Budgets (rolling windows)
+max_pages_per_hour = 100
+max_pages_per_day = 600
+max_products_per_session = 25
+
+# Block handling
+captcha_wait_minutes = 10         # how long to wait for you to solve a CAPTCHA/OTP/sign-in
+max_consecutive_blocks = 3        # stop the whole batch after this many blocks in a row
+
+# Output
+include_totals_in_reviews = false # true = repeat total ratings/reviews on every review row
+db_path = "output/reviews.db"
+output_dir = "output"
+debug_dir = "debug"               # HTML of pages that returned no reviews is saved here

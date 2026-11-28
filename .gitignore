@@ -1,0 +1,22 @@
+# Virtual environment and Python cache
+.venv/
+__pycache__/
+*.pyc
+
+# Amazon login sessions: NEVER commit these
+chrome_profile/
+browser_profile/
+browser_profile_chrome/
+
+# Scraped data, exports and logs
+output/
+debug/
+*.db
+*.db.bak
+*.xlsx
+*.log
+
+# Diagnostic files (contain page markup and tokens)
+portal_inspect.json
+diagnose_report.txt
+local.html
