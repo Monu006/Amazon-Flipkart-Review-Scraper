@@ -1,7 +1,4 @@
-"""Streamlit UI for the Amazon.in review scraper.
-
-Run from the project folder:   python -m streamlit run app.py
-"""
+"""Streamlit UI for the Amazon.in review scraper (the version you currently have)."""
 from __future__ import annotations
 
 import dataclasses
@@ -39,6 +36,17 @@ class Holder:
 @st.cache_resource
 def holder() -> Holder:
     return Holder()
+
+
+def clear_all() -> None:
+    """Forget the last finished job and empty the link box. Runs before the page reruns."""
+    h = holder()
+    if h.job is not None and h.job.is_active():
+        return                                   # never drop a job that is still running
+    h.job = None
+    st.session_state["links_text"] = ""
+    st.session_state["uploader_n"] = st.session_state.get("uploader_n", 0) + 1
+    st.session_state.pop("full_export", None)
 
 
 def base_config() -> Config:
@@ -116,26 +124,50 @@ st.title("🛒 Amazon.in Review Scraper")
 st.caption("Runs on your machine, in a visible browser, with your own manual login. "
            "It pauses and waits for you on CAPTCHA, OTP or sign-in pages.")
 
-with st.expander("Step 1 · Sign in to Amazon.in (once)", expanded=not Path(cfg.profile_dir).exists()):
-    st.write("A browser window opens. Sign in yourself, including any OTP. "
-             "The app never sees or stores your password; only the browser session is kept locally.")
-    if st.button("Open browser to sign in", disabled=active):
-        H.job = Job(cfg, [], mode="login").start()
+if job is not None:
+    c_clear, c_note = st.columns([1, 4])
+    c_clear.button("🧹 Clear / start new", on_click=clear_all, disabled=active)
+    if active:
+        c_note.caption("A run is in progress. Use Stop in the Status section; Clear unlocks as soon as it ends.")
+    else:
+        c_note.caption("Clears the last run's status and results and empties the link box. "
+                       "Your stored reviews, Excel files and settings are not touched.")
+
+attached = bool(cfg.cdp_url)
+with st.expander("Step 1 · Sign in to Amazon.in (once)",
+                 expanded=not attached and not Path(cfg.profile_dir).exists()):
+    if attached:
+        st.write("The app uses **your own Chrome** (started with start_chrome.bat). Sign in to amazon.in "
+                 "directly in that Chrome. You can skip this step. The button below only opens a tab there, "
+                 "reads the name Amazon shows at the top, and closes the tab.")
+    else:
+        st.write("A browser window opens. Sign in yourself, including any OTP. "
+                 "The app never sees or stores your password; only the browser session is kept locally.")
+    if st.button("Check sign-in" if attached else "Open browser to sign in", disabled=active):
+        new_job = Job(cfg, [], mode="login")
+        if attached:
+            new_job.confirm_login()              # no manual confirm needed: just read the name and finish
+        H.job = new_job.start()
         st.rerun()
     if job and job.mode == "login" and job.status == "finished" and not active:
-        if job.greeting:
-            st.success(f"Session saved. Amazon header shows: {job.greeting}")
+        greeting = (job.greeting or "").strip()
+        if not greeting:
+            st.warning("Could not read a signed-in name. Check that you are signed in to amazon.in "
+                       + ("in that Chrome." if attached else "before pressing the button."))
+        elif "sign in" in greeting.lower():
+            st.warning(f"Amazon shows \"{greeting}\", so you are NOT signed in. "
+                       + ("Sign in in that Chrome, then check again." if attached else "Sign in and try again."))
         else:
-            st.warning("Session saved, but I could not read the signed-in name. "
-                       "Check that you were signed in before pressing the button.")
+            st.success(("Signed in. " if attached else "Session saved. ") + f"Amazon header shows: {greeting}")
 
 st.subheader("Step 2 · Add product links")
 col_a, col_b = st.columns([3, 2])
 with col_a:
-    pasted = st.text_area("Amazon.in product links or ASINs (one per line)", height=160,
+    pasted = st.text_area("Amazon.in product links or ASINs (one per line)", height=160, key="links_text",
                           placeholder="https://www.amazon.in/dp/B0XXXXXXXX\nB0YYYYYYYY")
 with col_b:
-    upload = st.file_uploader("…or upload a list (.txt, .csv, .xlsx)", type=["txt", "csv", "xlsx", "xls"])
+    upload = st.file_uploader("…or upload a list (.txt, .csv, .xlsx)", type=["txt", "csv", "xlsx", "xls"],
+                              key="upload_" + str(st.session_state.get("uploader_n", 0)))
 
 raw_inputs = split_lines(pasted)
 if upload is not None:
@@ -214,6 +246,8 @@ status_panel()
 
 if job and job.mode == "scrape" and not active and job.status in ("finished", "error"):
     st.subheader("Results")
+    if job.status == "finished" and not (job.summary and job.summary.stopped_early):
+        st.success("Run finished. Use \"Clear / start new\" at the top to reset the page.")
     summ = job.summary
     if summ:
         r1, r2, r3, r4 = st.columns(4)

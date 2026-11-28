@@ -1,22 +1,26 @@
-# Virtual environment and Python cache
+# Amazon local data/session
+chrome_profile/
+browser_profile/
+browser_profile_chrome/
+output/
+debug/
+
+# Flipkart local data
+output_flipkart/
+debug_flipkart/
+
+# Python
 .venv/
 __pycache__/
 *.pyc
 
-# Amazon login sessions: NEVER commit these
-chrome_profile/
-browser_profile/
-browser_profile_chrome/
-
-# Scraped data, exports and logs
-output/
-debug/
+# Generated files
 *.db
-*.db.bak
+*.db.*ak
 *.xlsx
 *.log
 
-# Diagnostic files (contain page markup and tokens)
-portal_inspect.json
-diagnose_report.txt
-local.html
+# Diagnostic file*
+portal_inspect.json*diagnose_report.txt
+flipkart_inspect*.json
+sort_*.json
