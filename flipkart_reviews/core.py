@@ -6,6 +6,7 @@ TEXT (the date line such as "· 3 days ago"), and each card's text is parsed lin
 from __future__ import annotations
 
 import hashlib
+import html
 import re
 from dataclasses import dataclass
 from datetime import date
