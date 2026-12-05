@@ -30,7 +30,8 @@ class Config:
     long_break_max: float = 60
     max_pages_per_hour: int = 100
     max_pages_per_day: int = 600
-    max_products_per_session: int = 25
+    max_products_per_session: int = 25      # now the BATCH SIZE: 0 = everything in one batch
+    batch_pause_minutes: int = 10           # hold between batches (0 = continue straight away)
     captcha_wait_minutes: int = 10
     max_consecutive_blocks: int = 3
     include_totals_in_reviews: bool = False
@@ -38,6 +39,7 @@ class Config:
     output_dir: str = "output"
     debug_dir: str = "debug"
     cdp_url: str = ""
+
 
 def load_config(path: str | Path | None = "config.toml") -> Config:
     cfg = Config()

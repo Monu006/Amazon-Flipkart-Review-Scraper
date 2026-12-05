@@ -2,12 +2,18 @@
 
 Playwright's sync API must live in ONE thread, so the whole browser session is
 created and used inside the job thread. The UI only reads the job's state.
+
+Every scrape gets its own run folder:  output/Amazon run <date> <time>/
+  Amazon Batch 1_of_3.xlsx, Amazon Batch 2_of_3.xlsx, ...   (one backup per finished batch)
+  Amazon All Batches.xlsx                                    (everything, when there is more than one batch)
+A batch that was cut short (Stop / block / daily budget) is saved as "... (partial).xlsx".
 """
 from __future__ import annotations
 
 import logging
 import threading
 from collections import deque
+from datetime import datetime
 from pathlib import Path
 
 from .config import Config
@@ -41,7 +47,8 @@ class Job:
     def __init__(self, cfg: Config, inputs: list[str], mode: str = "scrape", session_factory=None):
         self.cfg, self.inputs, self.mode = cfg, list(inputs), mode
         self.session_factory = session_factory or _default_session_factory
-        self.status = "starting"        # starting | running | waiting_human | login_wait | finished | error
+        # starting | running | holding | waiting_human | login_wait | finished | error
+        self.status = "starting"
         self.waiting_reason = ""
         self.current_asin = ""
         self.product_index = 0
@@ -51,6 +58,14 @@ class Job:
         self.reviews_added = 0
         self.current_asin_total = 0
         self.total_ratings: int | None = None
+        # batch progress
+        self.batch_no = 0
+        self.batches_total = 0
+        self.hold_remaining = 0          # seconds left in the pause between batches
+        self.hold_next = 0               # number of the batch that starts after the pause
+        self.batch_files: list[Path] = []
+        self.run_dir: Path | None = None
+        self.remaining: list[str] = []   # inputs not finished when the run ended early
         self.log: deque[str] = deque(maxlen=300)
         self.summary: RunSummary | None = None
         self.error = ""
@@ -78,6 +93,19 @@ class Job:
         kind = ev["kind"]
         if kind == "batch_start":
             self.product_total = ev["total"]
+            self.batches_total = ev.get("batches", 0)
+        elif kind == "batch_begin":
+            self.batch_no = ev["batch"]
+            self.hold_remaining = 0
+            if self.status == "holding":
+                self.status = "running"
+        elif kind == "batch_hold":
+            self.status = "holding"
+            self.hold_remaining = ev["remaining"]
+            self.hold_next = ev["next_batch"]
+        elif kind == "batch_done":
+            if ev.get("path"):
+                self.batch_files.append(Path(ev["path"]))
         elif kind == "product_start":
             self.current_asin, self.product_index = ev["asin"], ev["index"]
             self.page, self.current_asin_total, self.total_ratings = 0, 0, None
@@ -117,8 +145,23 @@ class Job:
                 self.greeting = session.read_greeting()
         self.status = "finished"
 
+    # ---------------------------------------------------------------- scrape
+    def _save_excel(self, asins: list[str], name: str) -> Path:
+        """Write one workbook into the run folder and check that the file really exists."""
+        assert self.run_dir is not None
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        path = export_excel(self.cfg, asins, path=self.run_dir / name)
+        if not path.exists() or path.stat().st_size == 0:
+            raise OSError(f"{path} was not written")
+        return path
+
+    def _on_batch_done(self, batch_no: int, n_batches: int, asins: list[str], partial: bool) -> Path:
+        name = f"Amazon Batch {batch_no}_of_{n_batches}" + (" (partial)" if partial else "") + ".xlsx"
+        return self._save_excel(asins, name)
+
     def _run_scrape(self) -> None:
         cfg = self.cfg
+        self.run_dir = Path(cfg.output_dir) / ("Amazon run " + datetime.now().strftime("%Y-%m-%d %H%M%S"))
         storage = Storage(cfg.db_path)
         try:
             with self.session_factory(cfg) as session:
@@ -138,9 +181,24 @@ class Job:
                 self.summary = Scraper(
                     cfg, storage, session, pacer,
                     on_event=self._on_event, stop_event=self.stop_event,
+                    on_batch_done=self._on_batch_done,
                 ).run(self.inputs)
         finally:
             storage.close()
-        if self.summary and self.summary.asins:
-            self.excel_path = export_excel(cfg, self.summary.asins)
+
+        summ = self.summary
+        if summ:
+            self.remaining = list(summ.remaining)
+        if summ and summ.asins:
+            if summ.batches_total > 1:                       # one combined workbook for the whole run
+                name = "Amazon All Batches" + (" (partial)" if summ.stopped_early else "") + ".xlsx"
+                try:
+                    self.excel_path = self._save_excel(summ.asins, name)
+                except Exception as e:
+                    log.exception("Combined export failed")
+                    summ.details.append(f"Combined Excel failed: {e}. The batch files and the database are intact.")
+            elif self.batch_files:
+                self.excel_path = self.batch_files[-1]
+            if self.excel_path is None and self.batch_files:
+                self.excel_path = self.batch_files[-1]
         self.status = "finished"
