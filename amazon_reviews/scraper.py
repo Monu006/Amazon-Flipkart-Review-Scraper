@@ -1,4 +1,10 @@
-"""Orchestration: inputs -> ASINs -> paginated review collection with checkpoints."""
+"""Orchestration: inputs -> ASINs -> batches of products -> paginated review collection.
+
+Batches: "max_products_per_session" is now the BATCH SIZE. After every batch the optional
+`on_batch_done` callback saves an Excel backup, then the run holds for `batch_pause_minutes`
+and carries on with the next batch automatically. A Stop, a block or the daily budget still
+ends the whole run, but the products not yet finished are listed in `summary.remaining`.
+"""
 from __future__ import annotations
 
 import logging
@@ -36,13 +42,19 @@ class RunSummary:
     stopped_early: str = ""
     details: list[str] = field(default_factory=list)
     asins: list[str] = field(default_factory=list)
+    remaining: list[str] = field(default_factory=list)      # inputs not finished (re-paste these to continue)
+    batches_total: int = 0
+    batches_done: int = 0
+    batch_files: list[str] = field(default_factory=list)
 
 
 class Scraper:
     def __init__(self, cfg: Config, storage: Storage, session, pacer: Pacer,
-                 on_event=None, stop_event=None):
+                 on_event=None, stop_event=None, on_batch_done=None):
         self.cfg, self.storage, self.session, self.pacer = cfg, storage, session, pacer
         self.on_event, self.stop_event = on_event, stop_event
+        self.on_batch_done = on_batch_done            # (batch_no, batches, asins, partial) -> path
+        self._current: tuple[str, str] | None = None  # (asin, raw) of the product being scraped
         self._consecutive_blocks = 0
         self._date_from = date.fromisoformat(cfg.date_from) if cfg.date_from else None
         self._date_to = date.fromisoformat(cfg.date_to) if cfg.date_to else None
@@ -60,12 +72,10 @@ class Scraper:
         if self.stop_event is not None and self.stop_event.is_set():
             raise StopRequested("Stopped by user. Progress is saved; run again to resume.")
 
-    # ------------------------------------------------------------ batch
-    def run(self, raw_inputs: list[str]) -> RunSummary:
-        summary = RunSummary()
-        targets: list[tuple[str, str]] = []          # (asin, original input)
+    # ------------------------------------------------------------ inputs
+    def _resolve_targets(self, raw_inputs: list[str], summary: RunSummary) -> list[tuple[str, str]]:
+        targets: list[tuple[str, str]] = []          # (asin, original input), original order kept
         seen: set[str] = set()
-
         for raw in raw_inputs:
             parsed = parse_input(raw)
             if parsed.kind == "error":
@@ -81,55 +91,120 @@ class Scraper:
                 continue
             seen.add(asin)
             targets.append((asin, raw.strip()))
+        return targets
 
-        limit = self.cfg.max_products_per_session
-        if limit and len(targets) > limit:
-            summary.details.append(
-                f"{len(targets) - limit} product(s) deferred (max_products_per_session = {limit}); run again to continue."
-            )
-            targets = targets[:limit]
+    def _split_batches(self, targets: list[tuple[str, str]]) -> list[list[tuple[str, str]]]:
+        if not targets:
+            return []
+        size = self.cfg.max_products_per_session
+        if not size or size <= 0 or size >= len(targets):
+            return [targets]
+        return [targets[i:i + size] for i in range(0, len(targets), size)]
 
+    # ------------------------------------------------------------ run
+    def run(self, raw_inputs: list[str]) -> RunSummary:
+        summary = RunSummary()
+        targets = self._resolve_targets(raw_inputs, summary)
         summary.asins = [a for a, _ in targets]
-        self._emit("batch_start", total=len(targets), skipped_invalid=summary.products_failed)
+        batches = self._split_batches(targets)
+        n_batches = len(batches)
+        summary.batches_total = n_batches
+        pause_s = max(0, int(self.cfg.batch_pause_minutes)) * 60
+        self._emit("batch_start", total=len(targets), skipped_invalid=summary.products_failed, batches=n_batches)
 
-        for i, (asin, raw) in enumerate(targets):
-            try:
-                self._check_stop()
-                if i:
-                    self.pacer.product_pause()
+        finished = 0                      # products fully processed (ok or failed), across all batches
+        attempted: list[str] = []         # ASINs touched in the batch that is currently running
+        batch_no = 0
+        try:
+            for batch_no, batch in enumerate(batches, start=1):
+                attempted = []
+                self._emit("batch_begin", batch=batch_no, batches=n_batches, size=len(batch))
+                if n_batches > 1:
+                    log.info("Batch %d of %d: %d product(s)", batch_no, n_batches, len(batch))
+                for j, (asin, raw) in enumerate(batch):
                     self._check_stop()
-                self._emit("product_start", asin=asin, index=i + 1, total=len(targets))
-                added, pages, status, msg = self._scrape_product(asin, raw)
-                summary.reviews_added += added
-                summary.pages += pages
-                summary.products_ok += 1
-                self.storage.log_run(raw, asin, status, added, pages, msg)
-                log.info("%s: %s (+%d reviews, %d pages) %s", asin, status, added, pages, msg)
-                self._emit("product_done", asin=asin, added=added, pages=pages, status=status, message=msg)
-            except StopRequested as e:
-                summary.stopped_early = str(e)
-                self.storage.log_run(raw, asin, "stopped", 0, 0, str(e))
-                break
-            except DailyLimitReached as e:
-                summary.stopped_early = str(e)
-                self.storage.log_run(raw, asin, "stopped", 0, 0, str(e))
-                break
-            except BlockedError as e:
-                summary.stopped_early = str(e)
-                self.storage.log_run(raw, asin, "blocked", 0, 0, str(e))
-                break
-            except ProductNotFound as e:
-                self._fail(summary, raw, asin, str(e))
-            except Exception as e:                    # one bad product must not stop the batch
-                log.exception("Unexpected error for %s", asin)
-                self._fail(summary, raw, asin, f"Unexpected error: {e}")
+                    if j:
+                        self.pacer.product_pause()
+                        self._check_stop()
+                    attempted.append(asin)
+                    self._current = (asin, raw)
+                    self._process_product(asin, raw, finished + 1, len(targets), summary)
+                    self._current = None
+                    finished += 1
+                self._backup(batch_no, n_batches, attempted, False, summary)
+                summary.batches_done += 1
+                attempted = []
+                if batch_no < n_batches:
+                    self._hold(batch_no, n_batches, pause_s)
+        except (StopRequested, DailyLimitReached, BlockedError) as e:
+            asin, raw = self._current or ("", "")
+            status = "blocked" if isinstance(e, BlockedError) else "stopped"
+            summary.stopped_early = str(e)
+            self.storage.log_run(raw, asin, status, 0, 0, str(e))
+            self._current = None
+            if attempted:                                       # keep what the unfinished batch collected
+                self._backup(batch_no, n_batches, attempted, True, summary)
+            summary.remaining = [r for _, r in targets[finished:]]
         return summary
+
+    def _process_product(self, asin: str, raw: str, index: int, total: int, summary: RunSummary) -> None:
+        self._emit("product_start", asin=asin, index=index, total=total)
+        try:
+            added, pages, status, msg = self._scrape_product(asin, raw)
+        except ProductNotFound as e:
+            self._fail(summary, raw, asin, str(e))
+            return
+        except (StopRequested, DailyLimitReached, BlockedError):
+            raise                                               # handled once, in run()
+        except Exception as e:                                  # one bad product must not stop the batch
+            log.exception("Unexpected error for %s", asin)
+            self._fail(summary, raw, asin, f"Unexpected error: {e}")
+            return
+        summary.reviews_added += added
+        summary.pages += pages
+        summary.products_ok += 1
+        self.storage.log_run(raw, asin, status, added, pages, msg)
+        log.info("%s: %s (+%d reviews, %d pages) %s", asin, status, added, pages, msg)
+        self._emit("product_done", asin=asin, added=added, pages=pages, status=status, message=msg)
 
     def _fail(self, summary: RunSummary, raw: str, asin: str, msg: str) -> None:
         summary.products_failed += 1
         summary.details.append(f"{raw}: {msg}")
         self.storage.log_run(raw, asin, "failed", 0, 0, msg)
         log.warning("%s -> %s", raw, msg)
+
+    # ------------------------------------------------------------ batch backup and hold
+    def _backup(self, batch_no: int, n_batches: int, asins: list[str], partial: bool, summary: RunSummary) -> None:
+        """Save an Excel backup of this batch. A failed backup never stops the run (data is in SQLite)."""
+        if not self.on_batch_done or not asins:
+            return
+        try:
+            path = self.on_batch_done(batch_no, n_batches, list(asins), partial)
+        except Exception as e:
+            log.exception("Batch %d backup failed", batch_no)
+            summary.details.append(f"Batch {batch_no} Excel backup failed: {e}. Reviews are safe in the database.")
+            self._emit("batch_done", batch=batch_no, batches=n_batches, path="", partial=partial,
+                       products=len(asins), error=str(e))
+            return
+        if path:
+            summary.batch_files.append(str(path))
+        log.info("Batch %d of %d backup saved%s: %s", batch_no, n_batches, " (partial)" if partial else "", path)
+        self._emit("batch_done", batch=batch_no, batches=n_batches, path=str(path or ""),
+                   partial=partial, products=len(asins))
+
+    def _hold(self, batch_no: int, n_batches: int, seconds: int) -> None:
+        """Wait between batches. Stop works at any moment (the pacer's sleep is interruptible)."""
+        if seconds <= 0:
+            return
+        nxt = batch_no + 1
+        log.info("Batch %d of %d finished and backed up. Holding %d minute(s) before batch %d.",
+                 batch_no, n_batches, seconds // 60, nxt)
+        remaining = int(seconds)
+        while remaining > 0:
+            self._emit("batch_hold", batch=batch_no, next_batch=nxt, batches=n_batches, remaining=remaining)
+            self.pacer.sleep(1)
+            self._check_stop()
+            remaining -= 1
 
     # ---------------------------------------------------------- one product
     def _in_range(self, d: date | None) -> bool:
@@ -141,93 +216,6 @@ class Scraper:
             return False
         return True
 
-    # def _scrape_product(self, asin: str, raw: str) -> tuple[int, int, str, str]:
-        cfg, st = self.cfg, self.storage
-        ranged = bool(self._date_from or self._date_to)
-        # A date-range run always starts at page 1 and never touches the resume checkpoint,
-        # otherwise a partial range run could be mistaken for a partial full-history run.
-        prog = None if ranged else st.get_progress(asin)
-        resumed = bool(prog and not prog.complete)
-        # "Caught up" shortcut is only safe if an earlier run already completed the full history;
-        # otherwise the stored reviews may be just a chunk (e.g. from a date-range run).
-        can_stop_when_known = bool(prog and prog.complete)
-        page_no = prog.last_page + 1 if resumed else 1
-        if resumed:
-            log.info("%s: resuming from page %d", asin, page_no)
-
-        def mark(last_page: int, complete: bool) -> None:
-            if not ranged:
-                st.set_progress(asin, last_page, complete)
-
-        added_total = pages_done = 0
-        status, msg = "ok", ""
-
-        while True:
-            self._check_stop()
-            self.pacer.wait_for_budget()
-            self._check_stop()
-            parsed = self._get_page(asin, page_no)
-            st.record_page()
-            pages_done += 1
-            st.upsert_product(asin, raw, parsed.product)
-
-            if not parsed.reviews:
-                if page_no == 1:
-                    path = self._dump_debug(asin, page_no)
-                    status = "no_reviews"
-                    msg = f"No reviews found on page 1 (HTML saved to {path})"
-                    mark(0, True)
-                else:
-                    mark(page_no - 1, True)
-                break
-
-            reviews = parsed.reviews
-            # Reviews are newest-first, so one review older than date_from means we have passed the range.
-            stop_for_date = bool(self._date_from) and any(
-                r.review_date and r.review_date < self._date_from for r in reviews)
-            if ranged:
-                on_page = len(reviews)
-                reviews = [r for r in reviews if self._in_range(r.review_date)]
-                if not reviews and not stop_for_date:
-                    log.info("%s page %d: all %d reviews are newer than date_to, paging on",
-                             asin, page_no, on_page)
-
-            added, known = st.insert_reviews(asin, reviews)
-            added_total += added
-            self._consecutive_blocks = 0
-            log.info("%s page %d: %d new, %d already stored", asin, page_no, added, known)
-            self._emit("page", asin=asin, page=page_no, added=added, known=known,
-                       total_for_asin=st.count_reviews(asin),
-                       total_ratings=parsed.product.total_ratings,
-                       total_reviews=parsed.product.total_reviews)
-
-            if stop_for_date:
-                mark(page_no, True)
-                msg = f"Reached date_from {self._date_from}"
-                break
-            if cfg.stop_when_known and can_stop_when_known and not resumed and reviews and known == len(reviews):
-                mark(page_no, True)
-                msg = "Caught up with previously stored reviews"
-                break
-            if not parsed.has_next:
-                mark(page_no, True)
-                if ranged:
-                    msg = "Reached the last page of reviews"
-                break
-            mark(page_no, False)
-            if cfg.max_reviews_per_product and st.count_reviews(asin) >= cfg.max_reviews_per_product:
-                msg = f"Stopped at max_reviews_per_product = {cfg.max_reviews_per_product}"
-                break
-            if cfg.max_pages_per_product and pages_done >= cfg.max_pages_per_product:
-                msg = f"Stopped at max_pages_per_product = {cfg.max_pages_per_product}"
-                break
-            page_no += 1
-            self.pacer.page_pause(pages_done)
-
-        return added_total, pages_done, status, msg
-
-
-#new version of the _scrape_product method
     def _scrape_product(self, asin: str, raw: str) -> tuple[int, int, str, str]:
         cfg, st, sess = self.cfg, self.storage, self.session
         ranged = bool(self._date_from or self._date_to)
