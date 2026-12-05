@@ -1,4 +1,9 @@
-"""Human-like pacing and hourly/daily page budgets."""
+"""Human-like pacing and hourly/daily page budgets.
+
+Pauses are tied to how much work was done: a product that cost one page load (for example one
+with no reviews in your date range) gets a short pause; a product that needed many "Show more"
+clicks gets a longer one. The hourly and daily page budgets still apply on top.
+"""
 from __future__ import annotations
 
 import logging
@@ -47,6 +52,33 @@ class Pacer:
             delay += self._rng.uniform(c.long_break_min, c.long_break_max)
         self.sleep(delay, "(page pacing)")
 
-    def product_pause(self) -> None:
+    def product_pause(self, pages_used: int | None = None) -> None:
+        """Pause between two products. pages_used = page loads / clicks the product just cost.
+
+        product_delay_min..max is the pause after a product that cost ONE page. Each extra page adds
+        product_delay_per_page seconds, up to product_delay_cap. With product_delay_per_page = 0
+        (or pages_used = None) every product gets the same flat random pause, as before.
+        """
         c = self.cfg
-        self.sleep(self._rng.uniform(c.product_delay_min, c.product_delay_max), "(between products)")
+        pause = self._rng.uniform(c.product_delay_min, c.product_delay_max)
+        if pages_used is not None and c.product_delay_per_page > 0:
+            pause += c.product_delay_per_page * max(0, pages_used - 1)
+            if c.product_delay_cap > 0:
+                pause = min(pause, max(c.product_delay_cap, c.product_delay_max))
+        self.sleep(pause, "(between products)")
+
+    def batch_pause(self, pages_in_batch: int | None = None) -> int:
+        """Seconds to hold between two batches. A fresh value every time.
+
+        batch_pause_minutes..batch_pause_max_minutes is the FULL hold (max 0 = always the minimum).
+        If batch_pause_full_pages > 0 the hold shrinks in proportion to the pages the batch used,
+        so a batch of light products does not earn a full 10-minute rest.
+        """
+        c = self.cfg
+        lo = max(0, int(c.batch_pause_minutes)) * 60
+        hi = max(lo, int(c.batch_pause_max_minutes) * 60)
+        seconds = self._rng.uniform(lo, hi) if hi > lo else float(lo)
+        full = int(c.batch_pause_full_pages)
+        if pages_in_batch is not None and full > 0:
+            seconds *= min(1.0, max(0, pages_in_batch) / full)
+        return int(seconds)

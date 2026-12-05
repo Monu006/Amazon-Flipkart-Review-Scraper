@@ -1,9 +1,12 @@
 """Orchestration: inputs -> ASINs -> batches of products -> paginated review collection.
 
-Batches: "max_products_per_session" is now the BATCH SIZE. After every batch the optional
-`on_batch_done` callback saves an Excel backup, then the run holds for `batch_pause_minutes`
-and carries on with the next batch automatically. A Stop, a block or the daily budget still
-ends the whole run, but the products not yet finished are listed in `summary.remaining`.
+Batches: "max_products_per_session" is the BATCH SIZE. After every batch the optional
+`on_batch_done` callback saves an Excel backup, then the run holds and carries on with the next
+batch automatically. A Stop, a block or the daily budget still ends the whole run, but the
+products not yet finished are listed in `summary.remaining`.
+
+Pauses follow the work done: the pause after a product depends on how many pages it cost, and the
+hold between batches shrinks when the batch used few pages (see Pacer.product_pause / batch_pause).
 """
 from __future__ import annotations
 
@@ -55,6 +58,8 @@ class Scraper:
         self.on_event, self.stop_event = on_event, stop_event
         self.on_batch_done = on_batch_done            # (batch_no, batches, asins, partial) -> path
         self._current: tuple[str, str] | None = None  # (asin, raw) of the product being scraped
+        self._last_pages = 0                          # pages the previous product cost (sets the pause after it)
+        self._batch_pages = 0                         # pages the current batch has used (sets the hold after it)
         self._consecutive_blocks = 0
         self._date_from = date.fromisoformat(cfg.date_from) if cfg.date_from else None
         self._date_to = date.fromisoformat(cfg.date_to) if cfg.date_to else None
@@ -71,6 +76,10 @@ class Scraper:
     def _check_stop(self) -> None:
         if self.stop_event is not None and self.stop_event.is_set():
             raise StopRequested("Stopped by user. Progress is saved; run again to resume.")
+
+    def _count_pages(self, n: int) -> None:
+        self._last_pages = n
+        self._batch_pages += n
 
     # ------------------------------------------------------------ inputs
     def _resolve_targets(self, raw_inputs: list[str], summary: RunSummary) -> list[tuple[str, str]]:
@@ -109,7 +118,6 @@ class Scraper:
         batches = self._split_batches(targets)
         n_batches = len(batches)
         summary.batches_total = n_batches
-        pause_s = max(0, int(self.cfg.batch_pause_minutes)) * 60
         self._emit("batch_start", total=len(targets), skipped_invalid=summary.products_failed, batches=n_batches)
 
         finished = 0                      # products fully processed (ok or failed), across all batches
@@ -118,13 +126,14 @@ class Scraper:
         try:
             for batch_no, batch in enumerate(batches, start=1):
                 attempted = []
+                self._batch_pages = 0
                 self._emit("batch_begin", batch=batch_no, batches=n_batches, size=len(batch))
                 if n_batches > 1:
                     log.info("Batch %d of %d: %d product(s)", batch_no, n_batches, len(batch))
                 for j, (asin, raw) in enumerate(batch):
                     self._check_stop()
                     if j:
-                        self.pacer.product_pause()
+                        self.pacer.product_pause(self._last_pages)
                         self._check_stop()
                     attempted.append(asin)
                     self._current = (asin, raw)
@@ -135,6 +144,8 @@ class Scraper:
                 summary.batches_done += 1
                 attempted = []
                 if batch_no < n_batches:
+                    pause_s = self.pacer.batch_pause(self._batch_pages)
+                    log.info("Batch %d used %d page(s); hold set to %d s.", batch_no, self._batch_pages, pause_s)
                     self._hold(batch_no, n_batches, pause_s)
         except (StopRequested, DailyLimitReached, BlockedError) as e:
             asin, raw = self._current or ("", "")
@@ -149,17 +160,21 @@ class Scraper:
 
     def _process_product(self, asin: str, raw: str, index: int, total: int, summary: RunSummary) -> None:
         self._emit("product_start", asin=asin, index=index, total=total)
+        self._last_pages = 0
         try:
             added, pages, status, msg = self._scrape_product(asin, raw)
         except ProductNotFound as e:
+            self._count_pages(1)                                # the page was requested, so it counts
             self._fail(summary, raw, asin, str(e))
             return
         except (StopRequested, DailyLimitReached, BlockedError):
             raise                                               # handled once, in run()
         except Exception as e:                                  # one bad product must not stop the batch
             log.exception("Unexpected error for %s", asin)
+            self._count_pages(1)
             self._fail(summary, raw, asin, f"Unexpected error: {e}")
             return
+        self._count_pages(pages)
         summary.reviews_added += added
         summary.pages += pages
         summary.products_ok += 1
@@ -197,8 +212,9 @@ class Scraper:
         if seconds <= 0:
             return
         nxt = batch_no + 1
-        log.info("Batch %d of %d finished and backed up. Holding %d minute(s) before batch %d.",
-                 batch_no, n_batches, seconds // 60, nxt)
+        mins, secs = divmod(int(seconds), 60)
+        log.info("Batch %d of %d finished and backed up. Holding %d min %02d s before batch %d.",
+                 batch_no, n_batches, mins, secs, nxt)
         remaining = int(seconds)
         while remaining > 0:
             self._emit("batch_hold", batch=batch_no, next_batch=nxt, batches=n_batches, remaining=remaining)

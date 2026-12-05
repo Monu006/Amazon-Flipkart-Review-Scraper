@@ -22,13 +22,20 @@ date_to = ""                      # e.g. "2025-03-31" (newest review date to kee
 stop_when_known = true            # on re-runs, stop once a whole batch of reviews is already stored
 
 # ---------------------------------------------------------------- Pacing (seconds)
-page_delay_min = 4
+page_delay_min = 4                # between "Show more" clicks inside one product
 page_delay_max = 9
-product_delay_min = 20
-product_delay_max = 45
 long_break_every_pages = 15       # extra break every N pages inside one product
 long_break_min = 15
 long_break_max = 22
+
+# Pause after each product depends on how much work it cost:
+#   a product that cost ONE page (no reviews, or nothing in your date range) -> product_delay_min..max
+#   every extra page it needed adds product_delay_per_page seconds, up to product_delay_cap.
+# Set product_delay_per_page = 0 to go back to one flat pause (min..max) for every product.
+product_delay_min = 6
+product_delay_max = 12
+product_delay_per_page = 2
+product_delay_cap = 45
 
 # ---------------------------------------------------------------- Budgets (rolling windows)
 max_pages_per_hour = 150          # when reached, the app waits until the oldest page is more than an hour old
@@ -36,7 +43,11 @@ max_pages_per_day = 800           # when reached, the run stops and saves what i
 
 # ---------------------------------------------------------------- Batches
 max_products_per_session = 30     # BATCH SIZE: products per batch (0 = everything in one batch)
-batch_pause_minutes = 10          # hold between batches (0 = continue straight away)
+batch_pause_minutes = 10          # the FULL hold between batches (0 = continue straight away)
+batch_pause_max_minutes = 0       # 0 = the hold is always exactly the line above; e.g. 15 = a random hold between the two
+# The hold shrinks when the batch used few pages: hold = full hold x (pages used / batch_pause_full_pages).
+# 100 means a batch needs 100 pages to earn the whole hold. 0 = always the whole hold.
+batch_pause_full_pages = 100
 
 # ---------------------------------------------------------------- Block handling
 captcha_wait_minutes = 10         # how long to wait for you to solve a CAPTCHA / OTP / sign-in

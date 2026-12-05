@@ -25,13 +25,17 @@ class Config:
     page_delay_max: float = 9
     product_delay_min: float = 20
     product_delay_max: float = 45
+    product_delay_per_page: float = 0       # extra seconds per page a product used beyond its first (0 = flat pause)
+    product_delay_cap: float = 0            # upper limit for the pause after any product (0 = no cap)
     long_break_every_pages: int = 10
     long_break_min: float = 30
     long_break_max: float = 60
     max_pages_per_hour: int = 100
     max_pages_per_day: int = 600
-    max_products_per_session: int = 25      # now the BATCH SIZE: 0 = everything in one batch
-    batch_pause_minutes: int = 10           # hold between batches (0 = continue straight away)
+    max_products_per_session: int = 25      # BATCH SIZE: 0 = everything in one batch
+    batch_pause_minutes: int = 10           # shortest hold between batches (0 = continue straight away)
+    batch_pause_max_minutes: int = 0        # longest hold; 0 = always exactly batch_pause_minutes
+    batch_pause_full_pages: int = 0         # pages a batch must use to earn the FULL hold (0 = always full hold)
     captcha_wait_minutes: int = 10
     max_consecutive_blocks: int = 3
     include_totals_in_reviews: bool = False
