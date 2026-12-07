@@ -4,6 +4,10 @@ reviews : one row per UNIQUE review (product + fingerprint). "sorts" lists every
           that has shown this review so far.
 hits    : one row per sighting (every time a review is seen in any sort / page). Duplicates are
           scraped and recorded here, but only one row per review is kept in "reviews".
+links   : the product address found for a link that carried only a pid (see links.py).
+
+Two indexes keep the Excel export fast on a big database, the clock can be injected, and
+finished_recently() lets a long run be resumed without re-scraping what is already done.
 """
 from __future__ import annotations
 
@@ -33,6 +37,10 @@ CREATE TABLE IF NOT EXISTS runlog(
     new_reviews INTEGER, sightings INTEGER, pages INTEGER, message TEXT
 );
 CREATE TABLE IF NOT EXISTS page_log(ts REAL);
+CREATE TABLE IF NOT EXISTS links(pid TEXT PRIMARY KEY, slug TEXT, item_id TEXT, resolved_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_hits_pid_fp ON hits(pid, fp);
+CREATE INDEX IF NOT EXISTS idx_runlog_pid ON runlog(pid, status, ts);
+CREATE INDEX IF NOT EXISTS idx_pagelog_ts ON page_log(ts);
 """
 
 
@@ -51,6 +59,9 @@ class Storage:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path))
         self.db.executescript(SCHEMA)
+        # the page counters are only read over the last 24 hours, so older rows are dead weight
+        self.db.execute("DELETE FROM page_log WHERE ts < ?", (time.time() - 3 * 86400,))
+        self.db.commit()
 
     def close(self) -> None:
         self.db.commit()
@@ -96,6 +107,15 @@ class Storage:
     def count_unique(self, pid: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM reviews WHERE pid=?", (pid,)).fetchone()[0]
 
+    # ---- product addresses found for pid-only links
+    def get_link(self, pid: str):
+        row = self.db.execute("SELECT slug, item_id FROM links WHERE pid=?", (pid,)).fetchone()
+        return (row[0], row[1]) if row and row[1] else None
+
+    def save_link(self, pid: str, slug: str, item_id: str) -> None:
+        self.db.execute("INSERT OR REPLACE INTO links VALUES(?,?,?,?)", (pid, slug, item_id, _now()))
+        self.db.commit()
+
     def log_run(self, input_, pid, status, new, sightings, pages, message) -> None:
         self.db.execute(
             "INSERT INTO runlog(ts,input,pid,status,new_reviews,sightings,pages,message) VALUES(?,?,?,?,?,?,?,?)",
@@ -103,12 +123,24 @@ class Storage:
         )
         self.db.commit()
 
-    def record_page(self) -> None:
-        self.db.execute("INSERT INTO page_log VALUES(?)", (time.time(),))
+    def finished_recently(self, pid: str, hours: float) -> bool:
+        """True if this product finished normally (status 'ok') within the last `hours` hours."""
+        if not hours or hours <= 0:
+            return False
+        cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        row = self.db.execute(
+            "SELECT 1 FROM runlog WHERE pid=? AND status='ok' AND ts>=? LIMIT 1", (pid, cutoff)).fetchone()
+        return row is not None
+
+    # ---- page budget counters (the clock can be injected so the budget logic is testable)
+    def record_page(self, ts: float | None = None) -> None:
+        self.db.execute("INSERT INTO page_log VALUES(?)", (time.time() if ts is None else ts,))
         self.db.commit()
 
-    def pages_since(self, seconds: float) -> int:
-        return self.db.execute("SELECT COUNT(*) FROM page_log WHERE ts>=?", (time.time() - seconds,)).fetchone()[0]
+    def pages_since(self, seconds: float, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        return self.db.execute("SELECT COUNT(*) FROM page_log WHERE ts>=?", (now - seconds,)).fetchone()[0]
 
-    def oldest_page_since(self, seconds: float):
-        return self.db.execute("SELECT MIN(ts) FROM page_log WHERE ts>=?", (time.time() - seconds,)).fetchone()[0]
+    def oldest_page_since(self, seconds: float, now: float | None = None):
+        now = time.time() if now is None else now
+        return self.db.execute("SELECT MIN(ts) FROM page_log WHERE ts>=?", (now - seconds,)).fetchone()[0]

@@ -1,4 +1,11 @@
-"""Excel export for Flipkart: Reviews (unique), Products, Run log."""
+"""Excel export for Flipkart: Reviews (unique), Products, Run log.
+
+Changes in this version, needed for big lists:
+  * the products of a run are loaded into a temporary table, so an export of 1,000+ products
+    does not hit SQLite's limit on the number of ? placeholders;
+  * the Products sheet is built with one group-by instead of one scan per product;
+  * the Run log sheet lists only the products in the file (it used to list every run ever).
+"""
 from __future__ import annotations
 
 import sqlite3
@@ -28,8 +35,10 @@ def build_frames(db_path, pids=None, months=0):
     con = sqlite3.connect(str(db_path))
     where, params = [], []
     if pids:
-        where.append("r.pid IN (" + ",".join("?" * len(pids)) + ")")
-        params += list(pids)
+        con.execute("CREATE TEMP TABLE IF NOT EXISTS run_pids(pid TEXT PRIMARY KEY)")
+        con.execute("DELETE FROM run_pids")
+        con.executemany("INSERT OR IGNORE INTO run_pids VALUES(?)", [(p,) for p in pids])
+        where.append("r.pid IN (SELECT pid FROM run_pids)")
     cut = cutoff_for(months)
     if cut:
         where.append("(r.approx_date IS NULL OR r.approx_date >= ?)")
@@ -54,17 +63,20 @@ def build_frames(db_path, pids=None, months=0):
         con, params=params)
     reviews["Approx. date"] = pd.to_datetime(reviews["Approx. date"], errors="coerce").dt.date
 
+    prods = pd.read_sql_query(
+        "SELECT * FROM products" + (" WHERE pid IN (SELECT pid FROM run_pids)" if pids else "") + " ORDER BY pid", con)
+    by_pid = {pid: sub for pid, sub in reviews.groupby("Product code (PID)")}
+    empty = reviews.iloc[0:0]
     rows = []
-    prods = pd.read_sql_query("SELECT * FROM products" + (" WHERE pid IN (" + ",".join("?" * len(pids)) + ")" if pids else "")
-                              + " ORDER BY pid", con, params=list(pids or []))
     for _, p in prods.iterrows():
-        sub = reviews[reviews["Product code (PID)"] == p["pid"]]
+        sub = by_pid.get(p["pid"], empty)
+        sorts_col = sub["Found in sorts"].fillna("")
         row = {"Platform": "Flipkart", "Product code (PID)": p["pid"], "Product name": p["name"],
                "Input URL": p["input_url"], "Total ratings": p["total_ratings"],
                "Reviews claimed by Flipkart": p["total_reviews"],
                "Unique reviews in this export": len(sub)}
         for label in SORT_LABELS:
-            row["Found by " + label] = int(sub["Found in sorts"].fillna("").str.contains(label, regex=False).sum())
+            row["Found by " + label] = int(sorts_col.str.contains(label, regex=False).sum())
         row["Months filter"] = ("last " + str(months) + " months (approx.)") if months else "all"
         row["Last scraped"] = p["last_scraped"]
         rows.append(row)
@@ -74,7 +86,8 @@ def build_frames(db_path, pids=None, months=0):
     runlog = pd.read_sql_query(
         """SELECT ts AS "Timestamp", input AS "Input", pid AS "Product code (PID)", status AS "Status",
                   new_reviews AS "New unique reviews", sightings AS "Reviews seen (incl. duplicates)",
-                  pages AS "Pages fetched", message AS "Message" FROM runlog ORDER BY id DESC""", con)
+                  pages AS "Pages fetched", message AS "Message" FROM runlog """
+        + ("WHERE pid IN (SELECT pid FROM run_pids) " if pids else "") + "ORDER BY id DESC", con)
     con.close()
     return {"Reviews": reviews, "Products": products, "Run log": runlog}
 
@@ -106,6 +119,7 @@ def export_excel(db_path, output_dir, pids=None, months=0, path=None) -> Path:
         tag = ("_last" + str(months) + "m") if months else ""
         path = out / ("flipkart_reviews" + tag + "_" + datetime.now().strftime("%Y%m%d_%H%M%S") + ".xlsx")
     path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         for name, df in frames.items():
             df = df.apply(lambda col: col.map(_clean) if col.dtype == object else col)
