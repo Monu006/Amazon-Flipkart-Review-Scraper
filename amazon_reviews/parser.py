@@ -5,12 +5,14 @@ page (<div data-hook="review">). All Amazon-specific selectors live in this
 file, so a layout change only needs fixes here.
 """
 from __future__ import annotations
+from .rating_fallback import fill_product_rating
 
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from bs4 import BeautifulSoup
+from .rating_fallback import fill_product_rating
 
 
 @dataclass
@@ -145,7 +147,10 @@ def parse_review_page(html, domain="www.amazon.in"):
     page = ParsedPage()
 
     # --- product header (only present on the full page, not on review fragments)
+
+    fill_product_rating(soup, page.product)
     link = soup.select_one('[data-hook="product-link"]')
+    
     if link:
         page.product.name = _clean(link.get_text(" ", strip=True))
     avg_el = soup.select_one('[data-hook="rating-out-of-text"]')
@@ -164,6 +169,9 @@ def parse_review_page(html, domain="www.amazon.in"):
             page.product.total_ratings = _int(g.get_text(" ", strip=True))
 
     # --- reviews: no tag name here, so <li> (portal page) and <div> (old page) both match
+    # fill the rating, totals and review count when the older markup did not have them (rating_fallback.py)
+    fill_product_rating(soup, page.product)
+
     for node in soup.select('[data-hook="review"]'):
         review_id = node.get("id", "").strip()
         if not review_id:

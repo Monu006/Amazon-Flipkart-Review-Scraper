@@ -1,10 +1,13 @@
 """Excel export for Flipkart: Reviews (unique), Products, Run log.
 
-Changes in this version, needed for big lists:
-  * the products of a run are loaded into a temporary table, so an export of 1,000+ products
-    does not hit SQLite's limit on the number of ? placeholders;
-  * the Products sheet is built with one group-by instead of one scan per product;
-  * the Run log sheet lists only the products in the file (it used to list every run ever).
+Changes in this version:
+  * the Reviews sheet has three product-level columns next to each review's own Rating:
+    "Product lifetime rating", "Total ratings (product)" and "Total reviews (product)";
+  * the Products sheet has "Product lifetime rating";
+  * (kept from the earlier version) the products of a run are loaded into a temporary table, so an export of
+    1,000+ products does not hit SQLite's limit on placeholders; the Products sheet is built with one group-by;
+    the Run log sheet lists only the products in the file.
+A database made by an earlier version has no rating column: the cells are then simply blank.
 """
 from __future__ import annotations
 
@@ -33,6 +36,8 @@ def cutoff_for(months: int):
 
 def build_frames(db_path, pids=None, months=0):
     con = sqlite3.connect(str(db_path))
+    product_columns = {r[1] for r in con.execute("PRAGMA table_info(products)")}
+    avg_sql = "p.avg_rating" if "avg_rating" in product_columns else "NULL"
     where, params = [], []
     if pids:
         con.execute("CREATE TEMP TABLE IF NOT EXISTS run_pids(pid TEXT PRIMARY KEY)")
@@ -47,7 +52,9 @@ def build_frames(db_path, pids=None, months=0):
 
     reviews = pd.read_sql_query(
         """SELECT 'Flipkart' AS "Platform", r.pid AS "Product code (PID)", p.name AS "Product name",
-                  r.rating AS "Rating", r.title AS "Review title", r.body AS "Review text",
+                  r.rating AS "Rating", """ + avg_sql + """ AS "Product lifetime rating",
+                  p.total_ratings AS "Total ratings (product)", p.total_reviews AS "Total reviews (product)",
+                  r.title AS "Review title", r.body AS "Review text",
                   CASE r.truncated WHEN 1 THEN 'Y' ELSE 'N' END AS "Text truncated",
                   r.variant AS "Variant", r.name AS "Reviewer", r.city AS "City",
                   CASE r.verified WHEN 1 THEN 'Y' ELSE 'N' END AS "Verified purchase",
@@ -65,6 +72,7 @@ def build_frames(db_path, pids=None, months=0):
 
     prods = pd.read_sql_query(
         "SELECT * FROM products" + (" WHERE pid IN (SELECT pid FROM run_pids)" if pids else "") + " ORDER BY pid", con)
+    has_avg = "avg_rating" in prods.columns
     by_pid = {pid: sub for pid, sub in reviews.groupby("Product code (PID)")}
     empty = reviews.iloc[0:0]
     rows = []
@@ -73,6 +81,7 @@ def build_frames(db_path, pids=None, months=0):
         sorts_col = sub["Found in sorts"].fillna("")
         row = {"Platform": "Flipkart", "Product code (PID)": p["pid"], "Product name": p["name"],
                "Input URL": p["input_url"], "Total ratings": p["total_ratings"],
+               "Product lifetime rating": p["avg_rating"] if has_avg else None,
                "Reviews claimed by Flipkart": p["total_reviews"],
                "Unique reviews in this export": len(sub)}
         for label in SORT_LABELS:
@@ -81,7 +90,8 @@ def build_frames(db_path, pids=None, months=0):
         row["Last scraped"] = p["last_scraped"]
         rows.append(row)
     products = pd.DataFrame(rows, columns=["Platform", "Product code (PID)", "Product name", "Input URL", "Total ratings",
-                                           "Reviews claimed by Flipkart", "Unique reviews in this export"]
+                                           "Product lifetime rating", "Reviews claimed by Flipkart",
+                                           "Unique reviews in this export"]
                             + ["Found by " + s for s in SORT_LABELS] + ["Months filter", "Last scraped"])
     runlog = pd.read_sql_query(
         """SELECT ts AS "Timestamp", input AS "Input", pid AS "Product code (PID)", status AS "Status",

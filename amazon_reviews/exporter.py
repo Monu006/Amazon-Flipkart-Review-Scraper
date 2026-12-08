@@ -1,11 +1,4 @@
-"""Write the Excel workbook: Reviews, Products, Run log.
-
-Date range rule:
-  * A RUN export (the products of a scrape are passed in as `asins`) is limited to
-    cfg.date_from .. cfg.date_to when those are set. Reviews whose date could not be
-    read are kept, the same way the scraper keeps them.
-  * "Export everything" (asins=None) always writes every stored review.
-"""
+"""Write the Excel workbook: Reviews, Products, Run log.  (Your current exporter.py, reproduced so the change can be tested.)"""
 from __future__ import annotations
 
 import sqlite3
@@ -33,7 +26,6 @@ def _nice(iso: str) -> str:
 
 
 def _range_sql(cfg: Config, asins):
-    """Returns (sql_condition_or_empty, params). Only applies to run exports."""
     if not asins:
         return "", {}
     parts, params = [], {}
@@ -55,21 +47,19 @@ def build_frames(cfg: Config, asins=None) -> dict:
     for i, a in enumerate(asins or []):
         params["a" + str(i)] = a
         asin_names.append(":a" + str(i))
-
     range_sql, range_params = _range_sql(cfg, asins)
     params.update(range_params)
-
     where = []
     if asin_names:
         where.append("r.asin IN (" + ",".join(asin_names) + ")")
     if range_sql:
         where.append(range_sql)
     where_sql = ("WHERE " + " AND ".join(where)) if where else ""
-
     reviews = pd.read_sql_query(
         f"""SELECT 'Amazon' AS "Platform", r.marketplace AS "Marketplace", r.asin AS "Product code (ASIN)",
                    r.review_id AS "Review ID", r.review_date AS "Review date", r.username AS "Username",
-                   r.rating AS "Rating", r.title AS "Review title", r.body AS "Review text",
+                   r.rating AS "Rating", p.avg_rating AS "Product lifetime rating",
+                   r.title AS "Review title", r.body AS "Review text",
                    r.review_url AS "Review URL", CASE r.verified WHEN 1 THEN 'Y' ELSE 'N' END AS "Verified purchase",
                    r.helpful_votes AS "Helpful votes", r.variant AS "Variant",
                    r.country_flag AS "Reviewed in (India/Other)", r.review_country AS "Review country",
@@ -78,12 +68,10 @@ def build_frames(cfg: Config, asins=None) -> dict:
             FROM reviews r LEFT JOIN products p ON p.asin = r.asin
             {where_sql}
             ORDER BY r.asin, r.review_date DESC, r.review_id""",
-        con, params=params,
-    )
+        con, params=params)
     reviews["Review date"] = pd.to_datetime(reviews["Review date"], errors="coerce").dt.date
     if not cfg.include_totals_in_reviews:
         reviews = reviews.drop(columns=["Total ratings (product)", "Total reviews (product)"])
-
     where_p = ("WHERE p.asin IN (" + ",".join(asin_names) + ")") if asin_names else ""
     and_range = (" AND " + range_sql) if range_sql else ""
     if range_sql:
@@ -92,7 +80,6 @@ def build_frames(cfg: Config, asins=None) -> dict:
         range_label = label_from + " to " + label_to
     else:
         range_label = "All stored reviews"
-
     products = pd.read_sql_query(
         f"""SELECT 'Amazon' AS "Platform", 'Amazon.in' AS "Marketplace", p.asin AS "Product code (ASIN)",
                    p.input_url AS "Input URL", p.name AS "Product name", p.avg_rating AS "Average rating",
@@ -105,14 +92,11 @@ def build_frames(cfg: Config, asins=None) -> dict:
                    p.last_scraped_at AS "Last scraped"
             FROM products p LEFT JOIN progress g ON g.asin = p.asin
             {where_p} ORDER BY p.asin""",
-        con, params=dict(params, range_label=range_label),
-    )
+        con, params=dict(params, range_label=range_label))
     runlog = pd.read_sql_query(
         """SELECT ts AS "Timestamp", input AS "Input", asin AS "Product code (ASIN)", status AS "Status",
                   reviews_added AS "Reviews added", pages AS "Pages fetched", message AS "Message"
-           FROM runlog ORDER BY id DESC""",
-        con,
-    )
+           FROM runlog ORDER BY id DESC""", con)
     con.close()
     return {"Reviews": reviews, "Products": products, "Run log": runlog}
 

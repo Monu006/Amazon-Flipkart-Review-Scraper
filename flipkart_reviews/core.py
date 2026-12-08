@@ -1,7 +1,7 @@
 """Flipkart-specific pieces: links, sort orders, relative dates, review-card parsing.
 
-Flipkart's class names are scrambled and change often, so review cards are found from their
-TEXT (the date line such as "· 3 days ago"), and each card's text is parsed line by line.
+New in this version: the product's lifetime (overall) rating, worked out from the star counts that Flipkart shows
+under "N ratings and M reviews" (see parse_star_breakdown / rating_from_summary), and JS_PAGE returns those lines.
 """
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import date
 from urllib.parse import parse_qs, urlencode, urlparse
 
-# Sort code used in the address -> label used in the Excel "Found in sorts" column.
 SORTS = {
     "MOST_RECENT": "Most Recent",
     "MOST_HELPFUL": "Most Helpful",
@@ -23,7 +22,6 @@ SORT_CODES = list(SORTS)
 SORT_LABELS = list(SORTS.values())
 
 
-# ----------------------------------------------------------------------------- links
 @dataclass
 class ProductRef:
     raw: str
@@ -41,7 +39,6 @@ _ITEM_PATH = re.compile(r"/([^/]+)/(?:p|product-reviews)/(itm[0-9a-z]+)", re.I)
 
 
 def parse_input(raw: str) -> ProductRef:
-    """Accepts a Flipkart product link (/p/itm...) or reviews link (/product-reviews/itm...)."""
     text = (raw or "").strip()
     if not text:
         return ProductRef(raw, error="empty line")
@@ -73,7 +70,6 @@ def product_url(ref: ProductRef) -> str:
     return "https://www.flipkart.com/" + ref.slug + "/p/" + ref.item_id + "?pid=" + ref.pid
 
 
-# ----------------------------------------------------------------------------- dates
 _LEAD = re.compile(r"^[^A-Za-z0-9]+")
 _REL = re.compile(r"^(\d+|a|an)\s+(second|minute|hour|day|week|month|year)s?\s+ago$", re.I)
 _ABS = re.compile(r"^(?:(\d{1,2})\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[,\s]+(\d{4})$", re.I)
@@ -93,7 +89,6 @@ def is_date_line(text: str) -> bool:
 
 
 def age_days(text: str, today: date | None = None) -> int | None:
-    """'· 3 days ago' -> 3, '2 months ago' -> 60, 'Today' -> 0. None if unreadable. Approximate by design."""
     t = clean_date(text).lower()
     if t in ("today", "just now"):
         return 0
@@ -114,7 +109,6 @@ def age_days(text: str, today: date | None = None) -> int | None:
     return None
 
 
-# ----------------------------------------------------------------------------- cards
 @dataclass
 class Card:
     rating: float | None
@@ -138,35 +132,28 @@ _TRUNC = re.compile(r"\s*(\.\.\.|\u2026)\s*more$", re.I)
 
 
 def fingerprint(rating, title, variant, body, name, city) -> str:
-    """Identity of a review WITHOUT its date and vote counts (both change over time)."""
     key = "|".join([str(rating), title, variant, _TRUNC.sub("", body), name, city]).lower()
     key = re.sub(r"\s+", " ", key).strip()
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
 
 
 def parse_card(text: str) -> Card | None:
-    """Parse the visible text of one review card. Returns None if it does not look like a review."""
-    #lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-    # Flipkart's text is HTML-escaped, so unescape it first.
     lines = [html.unescape(ln).strip() for ln in (text or "").splitlines() if ln.strip()]
     if not lines or not _RATING.match(lines[0]):
         return None
     rating = float(lines[0])
     rest = [ln for ln in lines[1:] if ln not in ("\u2022", "\u00b7", "-")]
-
     date_text = ""
     for ln in reversed(rest):
         if is_date_line(ln):
             date_text = clean_date(ln)
             break
-
-    stop = len(rest)                                    # the review part ends at Helpful / Verified / date
+    stop = len(rest)
     for i, ln in enumerate(rest):
         if _HELPFUL.match(ln) or ln.lower() == "verified purchase" or is_date_line(ln):
             stop = i
             break
     main, tail = rest[:stop], rest[stop:]
-
     helpful, second = 0, None
     for i, ln in enumerate(tail):
         m = _HELPFUL.match(ln)
@@ -176,7 +163,6 @@ def parse_card(text: str) -> Card | None:
                 second = int(tail[i + 1].replace(",", ""))
             break
     verified = any(ln.lower() == "verified purchase" for ln in tail)
-
     title = main[0] if main else ""
     start = 1
     variant = ""
@@ -198,7 +184,6 @@ def parse_card(text: str) -> Card | None:
     truncated = bool(_TRUNC.search(body))
     if truncated:
         body = _TRUNC.sub("", body).rstrip() + " \u2026"
-
     return Card(rating, title, variant, body, truncated, name, city, verified, helpful, second,
                 date_text, age_days(date_text), fingerprint(rating, title, variant, body, name, city))
 
@@ -214,7 +199,67 @@ def product_name_from_title(title: str) -> str:
     return re.split(r"\s+Reviews?\s*:", title or "", maxsplit=1)[0].strip()
 
 
-# Runs inside the page: find review cards by their date line, return each card's visible text.
+# ------------------------------------------------------------------ lifetime rating
+_STARS = ("\u2605", "\u2B50")                      # the black star on Flipkart's page, and the emoji star
+_LEVEL_ONLY = re.compile(r"^[1-5]$")
+_COUNT_ONLY = re.compile(r"^\(?\s*([\d,]*\d[\d,]*)\s*\)?$")
+
+
+def _count_of(text) -> int | None:
+    m = _COUNT_ONLY.match((text or "").strip())
+    return int(m.group(1).replace(",", "")) if m else None
+
+
+def parse_star_breakdown(lines) -> dict:
+    """{star level: number of ratings} from the lines under "N ratings and M reviews". Only the levels that were found.
+
+    Flipkart shows each level on three lines:  "1" / "★" / "101".  The same reading also accepts a level and its count
+    on one line ("5 ★ 803", "5★ 803") and a level with its star followed by the count on the next line.
+    The first count found for a level is the one kept.
+    """
+    lines = [str(x).strip() for x in (lines or []) if str(x).strip()]
+    found = {}
+    for i, ln in enumerate(lines):
+        if not any(s in ln for s in _STARS):
+            continue
+        rest = ln
+        for s in _STARS:
+            rest = rest.replace(s, " ")
+        parts = rest.split()
+        level = count = None
+        if not parts:                                            # a star alone on its line: level before it, count after it
+            if i > 0 and _LEVEL_ONLY.match(lines[i - 1]):
+                level = int(lines[i - 1])
+            if i + 1 < len(lines):
+                count = _count_of(lines[i + 1])
+        elif len(parts) >= 2 and _LEVEL_ONLY.match(parts[0]):    # "5 ★ 803" or "5★ 803"
+            level, count = int(parts[0]), _count_of(parts[1])
+        elif len(parts) == 1 and _LEVEL_ONLY.match(parts[0]):    # "5 ★" with the count on the next line
+            level = int(parts[0])
+            if i + 1 < len(lines):
+                count = _count_of(lines[i + 1])
+        if level and count is not None and level not in found:
+            found[level] = count
+    return found
+
+
+def rating_from_summary(lines, total_ratings=None) -> float | None:
+    """The product's lifetime rating (1 to 5, two decimals), worked out from the star counts. None when it cannot be trusted.
+
+    It needs all five levels. If the page also states the total number of ratings, the star counts must add up to it
+    (a small difference is allowed); a page that shows different totals is not trusted, and the cell stays blank.
+    """
+    counts = parse_star_breakdown(lines)
+    if set(counts) != {1, 2, 3, 4, 5}:
+        return None
+    n = sum(counts.values())
+    if n <= 0:
+        return None
+    if total_ratings and abs(n - total_ratings) > max(2, round(0.01 * total_ratings)):
+        return None
+    return round(sum(level * c for level, c in counts.items()) / n, 2)
+
+
 JS_PAGE = r"""
 () => {
   const own = e => [...e.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join(' ').trim();
@@ -241,6 +286,9 @@ JS_PAGE = r"""
   });
   const body = document.body ? document.body.innerText : '';
   const m = body.match(/[\d,]+\s+ratings?\s+and\s+[\d,]+\s+reviews?/i);
-  return {cards: texts, count_line: m ? m[0] : '', title: document.title || ''};
+  const lines = body.split('\n').map(s => s.trim()).filter(Boolean);
+  const at = lines.findIndex(l => /[\d,]+\s+ratings?\s+and\s+[\d,]+\s+reviews?/i.test(l));
+  return {cards: texts, count_line: m ? m[0] : '', title: document.title || '',
+          summary_lines: at >= 0 ? lines.slice(at, at + 24) : []};
 }
 """

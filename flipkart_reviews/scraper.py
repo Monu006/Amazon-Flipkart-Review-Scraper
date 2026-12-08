@@ -28,6 +28,9 @@ Built for long lists (1,000+ products):
     * a product with no reviews has no "See all reviews" link. If the page clearly loaded (real title,
       enough text, not an error or captcha page), the product is recorded as having no reviews and the
       run carries on. A blank, blocked or broken page is a failure for that product only.
+  Lifetime rating
+    * on page 1 of a reviews page the star counts under "N ratings and M reviews" give the product's lifetime
+      rating (rating_from_summary), stored with the product and shown in the Excel files.
 """
 from __future__ import annotations
 
@@ -37,7 +40,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .core import SORTS, parse_card, parse_counts, product_name_from_title, reviews_url
+from .core import SORTS, parse_card, parse_counts, product_name_from_title, rating_from_summary, reviews_url
 from .links import looks_like_product_page, needs_resolve, parse_link, ref_from_urls
 from .storage import Storage
 
@@ -431,8 +434,9 @@ class FlipkartScraper:
                 self._resolve_streak = 0                     # a normal page loaded, so this is not a lookup failure
                 if self._no_link <= NO_LINK_DUMPS:
                     self._dump(ref.pid, "NOLINK")
-                name = product_name_from_title(data.get("title", ""))[:150]
-                self.st.upsert_product(ref.pid, ref.raw, name, None, None)
+                # The title of a short link's page is the same generic text for every product ("P Store Online - Buy P
+                # Online ..."), so it is not stored as the product's name.
+                self.st.upsert_product(ref.pid, ref.raw, "", None, None)
                 return False
             path = self._dump(ref.pid, "RESOLVE")
             ended = (data.get("final_url") or "no address")[:110]
@@ -488,8 +492,10 @@ class FlipkartScraper:
                     path = self._dump(ref.pid, code)
                     raise PageProblem("no reviews and no rating count on page 1 (page saved to " + path + ")")
                 if ratings is not None:
+                    # the lifetime rating, from the star counts on this page (None if they are not all there)
+                    avg = rating_from_summary(data.get("summary_lines"), ratings)
                     self.st.upsert_product(ref.pid, ref.raw, product_name_from_title(data.get("title", "")),
-                                           ratings, reviews)
+                                           ratings, reviews, avg)
                     if reviews is not None:
                         self._claimed = reviews
             claimed = self._claimed
