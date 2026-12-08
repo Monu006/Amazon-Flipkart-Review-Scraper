@@ -12,6 +12,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from flipkart_reviews.collector import clean_link, links_from_upload
 from flipkart_reviews.core import SORTS
 from flipkart_reviews.exporter import export_excel
 from flipkart_reviews.job import FlipkartJob
@@ -47,6 +48,7 @@ def clear_all():
         return
     h.job = None
     st.session_state["fk_links"] = ""
+    st.session_state["fk_upload_n"] = st.session_state.get("fk_upload_n", 0) + 1
     st.session_state.pop("fk_full_export", None)
 
 
@@ -125,14 +127,32 @@ if job is not None:
         c2.caption("Clears the last run from the page. Stored reviews and Excel files are kept.")
 
 st.subheader("Product links")
-links = st.text_area("Flipkart product or reviews links (one per line)", height=150, key="fk_links",
-                     placeholder="https://www.flipkart.com/.../p/itm...?pid=...\nhttps://www.flipkart.com/dl/p/p/p/p?pid=...")
+col_a, col_b = st.columns([3, 2])
+with col_a:
+    links = st.text_area("Flipkart product or reviews links (one per line)", height=150, key="fk_links",
+                         placeholder="https://www.flipkart.com/.../product-reviews/itm...?pid=...\nhttps://www.flipkart.com/p/p/p?pid=...")
+with col_b:
+    upload = st.file_uploader("…or upload the file made by collect_review_links.py (.xlsx, .csv, .txt)",
+                              type=["xlsx", "xls", "csv", "txt"], key="fk_upload_" + str(st.session_state.get("fk_upload_n", 0)),
+                              help="The 'Reviews URL' column is used. Rows without an address (no reviews link, failed) are left out.")
 raw, seen = [], set()
+from_file = 0
 for ln in (links or "").splitlines():
-    ln = ln.strip()
+    ln = clean_link(ln)
     if ln and ln not in seen:
         seen.add(ln)
         raw.append(ln)
+if upload is not None:
+    try:
+        for ln in links_from_upload(upload.name, upload.getvalue()):
+            if ln and ln not in seen:
+                seen.add(ln)
+                raw.append(ln)
+                from_file += 1
+    except Exception as e:
+        st.error("Could not read " + upload.name + ": " + str(e))
+if from_file:
+    st.caption(str(from_file) + " link(s) read from " + upload.name + ".")
 refs = [parse_link(r) for r in raw]
 valid = [r for r in refs if r.ok]
 bad = [r for r in refs if not r.ok]
@@ -143,8 +163,9 @@ if refs:
     if bad:
         show_table(pd.DataFrame([{"Input": r.raw[:90], "Problem": r.error} for r in bad[:100]]))
     if to_find:
-        st.info(str(len(to_find)) + " link(s) have no product-page address (the .../dl/p/p/p/p?pid=... kind). The app opens each "
-                "one once to find it, which costs one extra page per product. The result is remembered, so a re-run does not pay again.")
+        st.info(str(len(to_find)) + " link(s) have no product-page address (the .../p/p/p?pid=... kind). The app opens each "
+                "one once to find it, which costs one extra page per product. To do that step first and keep the result, "
+                "run collect_review_links.py and upload the Excel file it makes.")
     with st.expander("Preview the first 30 links"):
         show_table(pd.DataFrame([{"Input": r.raw[:90], "PID": r.pid,
                                   "Status": ("address found when scraped" if needs_resolve(r) else "OK") if r.ok else r.error}

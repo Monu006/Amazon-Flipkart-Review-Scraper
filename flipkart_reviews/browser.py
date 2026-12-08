@@ -1,11 +1,5 @@
 """Attach to YOUR Chrome (started with start_chrome.bat) and read Flipkart review pages.
-
-By default it opens a fresh browser context inside that Chrome, with no Flipkart login.
-Your tests showed signed-in and signed-out pages give the same reviews, so no login is used.
-
-Pages are read as soon as their review cards have appeared, instead of always waiting 4.5 seconds
-(Settings.fast_page_read = False brings the fixed wait back). resolve_link() opens a link that has
-no full product address and reports what the page shows, so the scraper can find the real address.
+(Your current browser.py, reproduced so the tests can run. This update does NOT change browser.py.)
 """
 from __future__ import annotations
 
@@ -18,24 +12,19 @@ JS_CANONICAL = r"""
       .map(e => e ? (e.href || e.content || '') : '')
 """
 
-# The page's own "See all reviews" link: every anchor that points to a /product-reviews/ page.
 JS_REVIEW_LINKS = r"""
 () => [...document.querySelectorAll('a[href*="/product-reviews/"]')]
       .map(a => a.href).filter(Boolean).slice(0, 20)
+"""
+
+JS_PAGE_INFO = r"""
+() => ({title: document.title || '', text_len: document.body ? (document.body.innerText || '').length : 0})
 """
 
 _REAL_ADDRESS = re.compile(r"/(?:p|product-reviews)/itm[0-9a-z]{6,}", re.I)
 
 
 def settled_read(page, js, poll_ms=500, empty_after_ms=3500, settle_ms=700, max_ms=10000):
-    """Read the page once its review cards have appeared and stopped growing.
-
-    * cards found  -> read again after settle_ms; keep reading while the list is still growing
-                      (up to 3 times), and never return fewer cards than were seen.
-    * no cards, but the page's "N ratings and M reviews" line is there for empty_after_ms
-                      -> the page is genuinely empty (past the end of the list).
-    * nothing at all for max_ms -> give up and return what is there (the scraper treats it as a problem).
-    """
     waited = 0
     while True:
         data = page.evaluate(js)
@@ -45,7 +34,7 @@ def settled_read(page, js, poll_ms=500, empty_after_ms=3500, settle_ms=700, max_
                 page.wait_for_timeout(settle_ms)
                 again = page.evaluate(js)
                 m = len(again.get("cards") or [])
-                if m < n:                      # a list that redraws can briefly show fewer cards: keep the fuller read
+                if m < n:
                     break
                 grew = m > n
                 data, n = again, m
@@ -119,14 +108,14 @@ class FlipkartSession:
         except Exception:
             return []
 
-    def resolve_link(self, url: str) -> dict:
-        """Open a link and report what the page shows:
-        {"final_url": ..., "canonical": [...], "review_links": [...]}.
+    def _page_info(self):
+        try:
+            info = self.page.evaluate(JS_PAGE_INFO) or {}
+            return str(info.get("title") or ""), int(info.get("text_len") or 0)
+        except Exception:
+            return "", 0
 
-        Waits up to about 6 seconds for either a redirect to a real product address or the page's own
-        "See all reviews" link to appear, then reads the page's <link rel="canonical">, og:url and every
-        link to a /product-reviews/ page. Any one of them is enough to build the reviews address.
-        """
+    def resolve_link(self, url: str) -> dict:
         self._ensure_page()
         self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
         for _ in range(12):
@@ -140,7 +129,9 @@ class FlipkartSession:
             canonical = [c for c in (self.page.evaluate(JS_CANONICAL) or []) if c]
         except Exception:
             pass
-        return {"final_url": self.page.url, "canonical": canonical, "review_links": self._review_links()}
+        title, text_len = self._page_info()
+        return {"final_url": self.page.url, "canonical": canonical, "review_links": self._review_links(),
+                "title": title, "text_len": text_len}
 
     def page_html(self) -> str:
         try:

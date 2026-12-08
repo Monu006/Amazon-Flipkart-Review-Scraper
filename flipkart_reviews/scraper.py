@@ -13,14 +13,21 @@ Built for long lists (1,000+ products):
     * the hold between batches shrinks when the batch used few pages.
   Safety
     * products are split into batches; after each batch an Excel backup is saved (on_batch_done);
-    * a Stop, a block, or the daily budget ends the run but keeps everything, saves a partial
-      backup, and lists the links still to do (summary.remaining / summary.failed_inputs);
+    * a Stop or the daily budget ends the run but keeps everything, saves a partial backup, and lists
+      the links still to do (summary.remaining / summary.failed_inputs);
     * "skip products finished in the last N hours" lets you re-paste the whole list after a crash
       and carry on where it stopped.
+  The run no longer stops by itself when several products in a row fail. Failed products are recorded,
+  listed for retry, and the run carries on. (resolve_streak_stop / page_problem_streak_stop turn the old
+  automatic stop back on; both are 0 = never by default.)
   Links without a full product address (…/p/p/p?pid=…, or …/product/p/itme?pid=…)
     * the app opens each one once, finds the real address the way you do by hand (address bar,
       canonical address, or the page's own "See all reviews" link), remembers it, and then scrapes
-      as usual. That costs one extra page per product, once.
+      as usual. That costs one extra page per product, once. The collect_review_links.py program can do
+      this step for the whole list first and save the results in an Excel file;
+    * a product with no reviews has no "See all reviews" link. If the page clearly loaded (real title,
+      enough text, not an error or captcha page), the product is recorded as having no reviews and the
+      run carries on. A blank, blocked or broken page is a failure for that product only.
 """
 from __future__ import annotations
 
@@ -31,12 +38,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .core import SORTS, parse_card, parse_counts, product_name_from_title, reviews_url
-from .links import needs_resolve, parse_link, ref_from_urls
+from .links import looks_like_product_page, needs_resolve, parse_link, ref_from_urls
 from .storage import Storage
 
 log = logging.getLogger(__name__)
 
 AGE_STOP_MARGIN_DAYS = 31      # relative dates are coarse ("2 months ago"), so only stop when clearly older
+NO_LINK_DUMPS = 3              # save the page of the first few "no reviews link" products so you can check them
+NO_LINK_WARN_AFTER = 10        # warn about a high share of "no reviews link" products once this many were looked up
 
 
 @dataclass
@@ -64,8 +73,9 @@ class Settings:
     # ---- budgets (rolling windows)
     max_pages_per_hour: int = 300
     max_pages_per_day: int = 0              # 0 = no daily cap
-    # ---- links without a full address
-    resolve_streak_stop: int = 5            # stop the run after this many links in a row whose product page was not found
+    # ---- automatic stop after failures in a row (OFF by default: failed products are listed for retry instead)
+    resolve_streak_stop: int = 0            # N > 0: stop after N short links in a row whose page did not load. 0 = never
+    page_problem_streak_stop: int = 0       # N > 0: stop after N products in a row with no reviews page. 0 = never
     # ---- batches and backups
     products_per_batch: int = 30            # 0 = everything in one batch
     batch_pause_minutes: int = 5            # the FULL hold between batches (0 = no hold)
@@ -104,6 +114,7 @@ class Summary:
     products_ok: int = 0
     products_failed: int = 0
     products_skipped: int = 0
+    products_no_link: int = 0                           # short links whose page has no "See all reviews" link
     new_reviews: int = 0
     sightings: int = 0
     pages: int = 0
@@ -150,7 +161,9 @@ class FlipkartScraper:
         self._last_pages = 0                      # pages the previous product used (sets the pause after it)
         self._batch_pages = 0                     # pages the current batch has used (sets the hold after it)
         self._problems_in_a_row = 0
-        self._resolve_streak = 0                  # short links in a row whose product page was not found
+        self._resolve_streak = 0                  # short links in a row whose lookup page failed to load
+        self._looked_up = 0                       # short links opened for a lookup in this run
+        self._no_link = 0                         # ... of which the page loaded but had no "See all reviews" link
 
     # ------------------------------------------------------------ helpers
     def _emit(self, kind, **data):
@@ -295,6 +308,12 @@ class FlipkartScraper:
             if attempted:                                   # keep what the unfinished batch collected
                 self._backup(batch_no, n_batches, attempted, True, summary)
             summary.remaining = [r.raw for r in refs[finished:]]
+        summary.products_no_link = self._no_link
+        if self._looked_up >= NO_LINK_WARN_AFTER and self._no_link * 2 > self._looked_up:
+            summary.details.append(
+                str(self._no_link) + " of " + str(self._looked_up) + " short links showed no 'See all reviews' link and were "
+                "recorded as products with no reviews. That is more than half: open a few of them in Chrome to confirm "
+                "they really have no reviews, and look at the pages saved in debug_flipkart.")
         return summary
 
     def _process(self, ref, index, total, summary):
@@ -310,19 +329,21 @@ class FlipkartScraper:
             self._resolve_streak += 1
             self._last_pages = max(1, self._product_pages)
             summary.pages += self._product_pages
-            if self._resolve_streak >= max(1, self.s.resolve_streak_stop):
-                raise TooManyProblems(str(self._resolve_streak) + " links in a row could not be turned into a product page. "
-                                      "Flipkart may be blocking, or these links are out of date. Stopping; check "
-                                      "the saved pages in debug_flipkart and try check_links.py on a few of them.")
+            limit = int(self.s.resolve_streak_stop or 0)
+            if limit > 0 and self._resolve_streak >= limit:        # off by default
+                raise TooManyProblems(str(self._resolve_streak) + " links in a row could not be turned into a product page, "
+                                      "and the pages did not look like normal Flipkart pages. Stopping because "
+                                      "'resolve_streak_stop' is set to " + str(limit) + ".")
             return
         except PageProblem as e:
             self._fail(ref, summary, str(e))
             self._problems_in_a_row += 1
-            if self._problems_in_a_row >= 2:
-                raise TooManyProblems("Two products in a row showed no reviews. Flipkart may be blocking "
-                                      "or the page changed. Stopping; check the saved page in debug_flipkart.")
             self._last_pages = max(1, self._product_pages)
             summary.pages += self._product_pages
+            limit = int(self.s.page_problem_streak_stop or 0)
+            if limit > 0 and self._problems_in_a_row >= limit:     # off by default
+                raise TooManyProblems(str(self._problems_in_a_row) + " products in a row showed no reviews page. Stopping "
+                                      "because 'page_problem_streak_stop' is set to " + str(limit) + ".")
             return
         except Exception as e:                               # one bad product must not stop the run
             log.exception("Unexpected error for %s", ref.pid)
@@ -384,21 +405,35 @@ class FlipkartScraper:
 
     # ------------------------------------------------------------ links without a full address
     def _resolve_ref(self, ref):
-        """Find the /p/itm... address for a short link and fill it into `ref`."""
+        """Find the /p/itm... address for a short link and fill it into `ref`.
+
+        Returns True when the address is known. Returns False when the page loaded normally but has no
+        "See all reviews" link, which is what a product without reviews looks like. Raises LinkProblem
+        when the page did not load properly (blank, blocked, error page).
+        """
         cached = self.st.get_link(ref.pid)
         if cached:
             ref.slug, ref.item_id = cached
             self._resolve_streak = 0
-            return
+            return True
         self._budget()
         try:
             data = self.session.resolve_link(ref.raw) or {}
         finally:
             self._count_page()                               # the page was loaded, so it counts against the budget
+        self._looked_up += 1
         urls = ([data.get("final_url", "")] + list(data.get("canonical") or [])
                 + list(data.get("review_links") or []))
         found = ref_from_urls(urls, pid=ref.pid)
         if not found:
+            if looks_like_product_page(data):
+                self._no_link += 1
+                self._resolve_streak = 0                     # a normal page loaded, so this is not a lookup failure
+                if self._no_link <= NO_LINK_DUMPS:
+                    self._dump(ref.pid, "NOLINK")
+                name = product_name_from_title(data.get("title", ""))[:150]
+                self.st.upsert_product(ref.pid, ref.raw, name, None, None)
+                return False
             path = self._dump(ref.pid, "RESOLVE")
             ended = (data.get("final_url") or "no address")[:110]
             raise LinkProblem("could not find the product page for this link (it ended at " + ended +
@@ -410,11 +445,14 @@ class FlipkartScraper:
         self.st.save_link(ref.pid, slug, item_id)
         self._resolve_streak = 0
         self._pause(self.s.resolve_delay_min, self.s.resolve_delay_max)
+        return True
 
     # ------------------------------------------------------------ one product, all sorts
     def _product(self, ref):
         if needs_resolve(ref):
-            self._resolve_ref(ref)
+            if not self._resolve_ref(ref):
+                return 0, 0, ("no 'See all reviews' link on the product page, so the product seems to have no reviews ["
+                              + str(self._product_pages) + " pages]")
         new_total = sight_total = 0
         notes = []
         sorts = list(self.s.sorts)

@@ -1,14 +1,4 @@
-"""SQLite store for Flipkart reviews.
-
-reviews : one row per UNIQUE review (product + fingerprint). "sorts" lists every sort order
-          that has shown this review so far.
-hits    : one row per sighting (every time a review is seen in any sort / page). Duplicates are
-          scraped and recorded here, but only one row per review is kept in "reviews".
-links   : the product address found for a link that carried only a pid (see links.py).
-
-Two indexes keep the Excel export fast on a big database, the clock can be injected, and
-finished_recently() lets a long run be resumed without re-scraping what is already done.
-"""
+"""SQLite store for Flipkart reviews (unchanged by this update; reproduced so the tests can run)."""
 from __future__ import annotations
 
 import sqlite3
@@ -59,7 +49,6 @@ class Storage:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(str(path))
         self.db.executescript(SCHEMA)
-        # the page counters are only read over the last 24 hours, so older rows are dead weight
         self.db.execute("DELETE FROM page_log WHERE ts < ?", (time.time() - 3 * 86400,))
         self.db.commit()
 
@@ -68,7 +57,6 @@ class Storage:
         self.db.close()
 
     def save_cards(self, pid: str, cards: list[Card], sort_label: str, page: int) -> int:
-        """Store a page of cards. Returns how many were NEW unique reviews."""
         now_dt = datetime.now()
         now = now_dt.strftime("%Y-%m-%d %H:%M:%S")
         new = 0
@@ -107,7 +95,6 @@ class Storage:
     def count_unique(self, pid: str) -> int:
         return self.db.execute("SELECT COUNT(*) FROM reviews WHERE pid=?", (pid,)).fetchone()[0]
 
-    # ---- product addresses found for pid-only links
     def get_link(self, pid: str):
         row = self.db.execute("SELECT slug, item_id FROM links WHERE pid=?", (pid,)).fetchone()
         return (row[0], row[1]) if row and row[1] else None
@@ -124,7 +111,6 @@ class Storage:
         self.db.commit()
 
     def finished_recently(self, pid: str, hours: float) -> bool:
-        """True if this product finished normally (status 'ok') within the last `hours` hours."""
         if not hours or hours <= 0:
             return False
         cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
@@ -132,7 +118,6 @@ class Storage:
             "SELECT 1 FROM runlog WHERE pid=? AND status='ok' AND ts>=? LIMIT 1", (pid, cutoff)).fetchone()
         return row is not None
 
-    # ---- page budget counters (the clock can be injected so the budget logic is testable)
     def record_page(self, ts: float | None = None) -> None:
         self.db.execute("INSERT INTO page_log VALUES(?)", (time.time() if ts is None else ts,))
         self.db.commit()
